@@ -49,3 +49,17 @@ async def test_concurrent_sends(mock_connect):
 
     assert result1.result == 1
     assert result2.result == 2
+
+
+@unittest.mock.patch("websockets.asyncio.client.connect")
+def test_max_message_size(mock_connect):
+    WebSocketTransport("ws://localhost:9944")
+
+    assert mock_connect.call_args.kwargs["max_size"] == 2 * 2**20
+
+
+@unittest.mock.patch("websockets.asyncio.client.connect")
+def test_max_message_size_override(mock_connect):
+    WebSocketTransport("ws://localhost:9944", max_size=None)
+
+    assert mock_connect.call_args.kwargs["max_size"] is None
