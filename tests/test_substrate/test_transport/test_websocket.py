@@ -100,6 +100,26 @@ async def test_pending_request_fails_when_server_closes_connection():
 
 
 @pytest.mark.asyncio
+async def test_subscription_fails_when_server_closes_connection():
+    async def handler(websocket):
+        request = json.loads(await websocket.recv())
+        await websocket.send(
+            json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": "sub-1"})
+        )
+        await asyncio.sleep(0.1)
+        await websocket.close()
+
+    async with serve(handler) as uri, WebSocketTransport(uri) as transport:
+        response = await transport.send(make_request())
+        subscription = transport.subscribe(response.result)
+
+        async with asyncio.timeout(5):
+            item = await subscription.get()
+
+    assert isinstance(item, websockets.exceptions.ConnectionClosedOK)
+
+
+@pytest.mark.asyncio
 async def test_reconnects_after_server_closes_idle_connection():
     connections = 0
 

@@ -189,6 +189,10 @@ class WebSocketTransport(BaseTransport):
         except websockets.exceptions.ConnectionClosed as exc:
             for subscription in self._subscriptions.values():
                 subscription.put_nowait(exc)
+        else:
+            # A clean close (code 1000) ends `async for` without raising.
+            for subscription in self._subscriptions.values():
+                subscription.put_nowait(_connection_closed_exception(connection))
         finally:
             self._fail_pending(connection)
 
