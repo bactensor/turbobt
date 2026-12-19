@@ -7,6 +7,7 @@ import types
 import typing
 
 import websockets.asyncio.client
+import websockets.protocol
 
 from .._models import Request, Response
 from .base import BaseTransport, Timeout
@@ -22,6 +23,18 @@ logger = logging.getLogger(__name__)
 # Largest incoming message accepted. The websockets default (1 MiB) is too small:
 # since Subtensor runtime 509 the V15 metadata response is ~1.06 MB.
 MAX_MESSAGE_SIZE = 2 * 2**20
+
+_CLOSED_STATES = (websockets.protocol.State.CLOSING, websockets.protocol.State.CLOSED)
+
+
+def _connection_closed_exception(
+    connection: websockets.asyncio.client.ClientConnection,
+) -> websockets.exceptions.ConnectionClosed:
+    try:
+        return connection.protocol.close_exc
+    except AssertionError:
+        # The connection is still closing (or the receiving task was cancelled).
+        return websockets.exceptions.ConnectionClosedError(None, None)
 
 
 class WebSocketTransport(BaseTransport):
@@ -48,6 +61,7 @@ class WebSocketTransport(BaseTransport):
         self._retries = retries
         self._timeout = timeout
         self._futures: dict[int, asyncio.Future] = {}
+        self._sent_over: dict[int, websockets.asyncio.client.ClientConnection] = {}
         self._subscriptions: dict[str, asyncio.Queue] = {}
         self._connection: websockets.asyncio.client.ClientConnection | None = None
 
@@ -69,35 +83,53 @@ class WebSocketTransport(BaseTransport):
         async with self.__lock:
             connection = await self.__connections.__anext__()
 
+        if isinstance(connection, Exception):
+            raise connection
+
         try:
             yield connection
         except websockets.exceptions.ConnectionClosed as e:
             async with self.__lock:
-                await self.__connections.athrow(e)
+                # Another request may have already replaced this connection.
+                if connection is self._connection:
+                    await self.__connections.athrow(e)
+            raise
 
     async def _connections_generator(
         self,
         connect: websockets.asyncio.client.connect,
     ):
-        task = None
         delays = None
         retries_left = self._retries
 
         while True:
+            established = False
+
             try:
-                if self._connection:
-                    await self._connection.close()
-            except Exception as e:
-                logger.info(f"Error when closing connection: {e!r}")
-            try:
-                async with connect as self._connection:
-                    task = asyncio.create_task(self._recv(self._connection))
+                async with connect as connection:
+                    self._connection = connection
+                    established = True
+                    task = asyncio.create_task(self._recv(connection))
                     delays = None
                     retries_left = self._retries
 
-                    while True:
-                        yield self._connection
+                    try:
+                        # A connection closed by the server is replaced on the next request.
+                        while connection.state not in _CLOSED_STATES:
+                            yield connection
+                    finally:
+                        task.cancel()
             except Exception as exc:
+                self._connection = None
+
+                if established and isinstance(
+                    exc, websockets.exceptions.ConnectionClosed
+                ):
+                    # Thrown in by connected(); reconnect on the next request.
+                    logger.info(f"Connection closed: {exc}")
+                    yield None
+                    continue
+
                 retries_left -= 1
 
                 try:
@@ -107,9 +139,10 @@ class WebSocketTransport(BaseTransport):
 
                 if new_exc or retries_left < 0:
                     connect.logger.exception("connect failed", exc_info=new_exc or exc)
-                    yield
                     retries_left = self._retries
                     delays = None
+                    # connected() raises it to the caller.
+                    yield new_exc or exc
                     continue
 
                 if delays is None:
@@ -124,9 +157,6 @@ class WebSocketTransport(BaseTransport):
                 )
 
                 await asyncio.sleep(delay)
-            finally:
-                if task:
-                    task.cancel()  # TODO needed?
 
     async def _recv(
         self,
@@ -138,6 +168,7 @@ class WebSocketTransport(BaseTransport):
 
                 try:
                     future = self._futures.pop(message_body["id"])
+                    self._sent_over.pop(message_body["id"], None)
                 except KeyError:
                     try:
                         subscription = self._subscriptions[
@@ -158,6 +189,31 @@ class WebSocketTransport(BaseTransport):
         except websockets.exceptions.ConnectionClosed as exc:
             for subscription in self._subscriptions.values():
                 subscription.put_nowait(exc)
+        else:
+            # A clean close (code 1000) ends `async for` without raising.
+            for subscription in self._subscriptions.values():
+                subscription.put_nowait(_connection_closed_exception(connection))
+        finally:
+            self._fail_pending(connection)
+
+    def _fail_pending(
+        self,
+        connection: websockets.asyncio.client.ClientConnection,
+    ) -> None:
+        """
+        Fail requests sent over a connection that will not deliver their responses anymore.
+        """
+
+        exc = _connection_closed_exception(connection)
+
+        for future_id, sent_over in list(self._sent_over.items()):
+            if sent_over is not connection:
+                continue
+
+            future = self._futures.get(future_id)
+
+            if future and not future.done():
+                future.set_exception(exc)
 
     async def send(self, request: Request) -> Response:
         """
@@ -178,6 +234,8 @@ class WebSocketTransport(BaseTransport):
             self._futures[future_id] = future
 
             async with self.connected() as connection:
+                self._sent_over[future_id] = connection
+
                 async with asyncio.timeout(self._timeout.write):
                     await connection.send(
                         json.dumps(
@@ -206,6 +264,7 @@ class WebSocketTransport(BaseTransport):
             )
         except Exception:
             del self._futures[future_id]
+            self._sent_over.pop(future_id, None)
             raise
 
     async def close(self):
@@ -213,6 +272,7 @@ class WebSocketTransport(BaseTransport):
             future.cancel()
 
         self._futures.clear()
+        self._sent_over.clear()
         self._subscriptions.clear()
 
         await self.__connections.aclose()
