@@ -19,6 +19,10 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
+# Largest incoming message accepted. The websockets default (1 MiB) is too small:
+# since Subtensor runtime 509 the V15 metadata response is ~1.06 MB.
+MAX_MESSAGE_SIZE = 2 * 2**20
+
 
 class WebSocketTransport(BaseTransport):
     def __init__(
@@ -37,7 +41,7 @@ class WebSocketTransport(BaseTransport):
             websockets.asyncio.client.connect(
                 uri,
                 open_timeout=timeout.connect,
-                **kwargs,
+                **{"max_size": MAX_MESSAGE_SIZE, **kwargs},
             ),
         )
 
